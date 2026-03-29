@@ -1,426 +1,477 @@
-import streamlit as st
+from __future__ import annotations
+
+from pathlib import Path
+
 import pandas as pd
 import plotly.express as px
-
-st.set_page_config(page_title="VA Food Facility Inspections", layout="wide")
-
-@st.cache_data(show_spinner=False)
-def load_data(path: str = "cleaned_inspections.parquet") -> pd.DataFrame:
-    df = pd.read_parquet(path)
-
-    # Coerce once on load to avoid downstream axis/label issues
-    if 'InspectionDate' in df.columns:
-        df['InspectionDate'] = pd.to_datetime(df['InspectionDate'], errors='coerce')
-    if 'Zip' in df.columns:
-        df['Zip'] = df['Zip'].astype(str).str[:5]
-    if 'class' in df.columns:
-        df['class'] = df['class'].astype(str).str.strip().str.title()
-        df.loc[df['class'].isin(['', 'Nan', 'None']), 'class'] = pd.NA
-    if 'permitType' in df.columns:
-        df['permitType'] = df['permitType'].astype(str).str.strip().str.title()
-    if 'status' in df.columns:
-        df['status'] = df['status'].astype(str)
-
-    # Helpful booleans if missing (defensive)
-    for col, default in [('isRepeat', False), ('isCorrected', False), ('isPriority', False)]:
-        if col not in df.columns:
-            df[col] = default
-
-    return df
-
-df = load_data()
-st.title("📋 Virginia Food Facility Inspections (2022–2025)")
-
-# -------------------------
-# Sidebar filters
-# -------------------------
-st.sidebar.header("🔍 Filter Inspections")
-
-# ---- Date Range: two single calendars + inline reset ----
-
-min_d = pd.to_datetime(df['InspectionDate'].min()).date() if df['InspectionDate'].notna().any() else None
-max_d = pd.to_datetime(df['InspectionDate'].max()).date() if df['InspectionDate'].notna().any() else None
-
-def _reset_dates():
-    st.session_state["start_date"] = min_d
-    st.session_state["end_date"] = max_d
-    # no st.rerun() needed; callbacks re-run automatically
-
-# seed once
-if min_d and max_d and "start_date" not in st.session_state:
-    st.session_state["start_date"] = min_d
-if min_d and max_d and "end_date" not in st.session_state:
-    st.session_state["end_date"] = max_d
-
-if min_d and max_d:
-    # Header row: title + tight reset icon
-    st.sidebar.markdown("""
-    <style>
-    /* Make reset button look like a text/icon, no gray box */
-    div[data-testid="stSidebar"] button[kind="secondary"]{
-    background: transparent !important;
-    border: none !important;
-    box-shadow: none !important;
-    padding: 0 !important;
-    min-height: 0 !important;
-    line-height: 1 !important;
-    }
-    div[data-testid="stSidebar"] button[kind="secondary"] p {
-    margin: 0 !important;
-    font-size: 1rem !important;
-    }
-    </style>
-    """, unsafe_allow_html=True)
-
-    def _reset_dates():
-        st.session_state["start_date"] = min_d
-        st.session_state["end_date"]   = max_d
-
-    if min_d and max_d:
-        # Title row with reset inline
-        tcol, rcol = st.sidebar.columns([0.85, 0.15])
-        with tcol:
-            st.markdown("**Date Range**")
-        with rcol:
-            st.button("↺", help=f"Reset to {min_d} – {max_d}", on_click=_reset_dates)
-
-        # Two date pickers beneath
-        cstart, cend = st.sidebar.columns(2)
-        with cstart:
-            start_val = st.date_input(
-                "Start",
-                value=st.session_state.get("start_date", min_d),
-                min_value=min_d,
-                max_value=max_d,
-                key="start_date_input",
-            )
-        with cend:
-            end_val = st.date_input(
-                "End",
-                value=st.session_state.get("end_date", max_d),
-                min_value=min_d,
-                max_value=max_d,
-                key="end_date_input",
-            )
+import streamlit as st
 
 
-    # Validate & clamp
-    start_val = max(min_d, min(max_d, start_val))
-    end_val = max(min_d, min(max_d, end_val))
-    if start_val > end_val:
-        # UX quirk: snap the end to start if user drags start past end
-        end_val = start_val
-
-    # sync state
-    st.session_state["start_date"] = start_val
-    st.session_state["end_date"] = end_val
-
-    # downstream timestamps
-    start_d = pd.to_datetime(start_val)
-    end_d = pd.to_datetime(end_val)
-else:
-    start_d = end_d = None
-    st.sidebar.info("No date data available.")
-
-# Core filters
-zip_filter = st.sidebar.multiselect("ZIP Code", sorted(df['Zip'].dropna().unique()))
-type_filter = st.sidebar.multiselect("Permit Type", sorted(df['permitType'].dropna().unique()))
-risk_filter = st.sidebar.slider("Facility Risk Rating", 1, 4, (1, 4))
-class_choices = sorted(df['class'].dropna().unique())
-class_filter = st.sidebar.multiselect("Violation Class", class_choices)
-
-# Only Currently Permitted?
-only_permitted = st.sidebar.checkbox("Only Currently Permitted", value=True)
-
-# Quick name search
-q = st.sidebar.text_input("Search Facility Name (contains)")
-
-# -------------------------
-# Apply filters
-# -------------------------
-filtered = df.copy()
-
-if start_d is not None and end_d is not None:
-    filtered = filtered[(filtered['InspectionDate'] >= start_d) & (filtered['InspectionDate'] <= end_d)]
-if zip_filter:
-    filtered = filtered[filtered['Zip'].isin(zip_filter)]
-if type_filter:
-    filtered = filtered[filtered['permitType'].isin(type_filter)]
-if class_filter:
-    filtered = filtered[filtered['class'].isin(class_filter)]
-if only_permitted and 'status' in filtered.columns:
-    filtered = filtered[filtered['status'].str.lower() == 'permitted']
-if q:
-    filtered = filtered[filtered['permitName'].astype(str).str.contains(q, case=False, na=False)]
-
-# -------------------------
-# Summary metrics
-# -------------------------
-st.markdown("### Summary Stats")
-col1, col2, col3, col4 = st.columns(4)
-col1.metric("Records (filtered)", f"{len(filtered):,}")
-col2.metric("Repeat Violations", f"{int(filtered['isRepeat'].sum()):,}")
-col3.metric("Corrected On Site", f"{int(filtered['isCorrected'].sum()):,}")
-if 'facilityRiskRating' in filtered.columns and filtered['facilityRiskRating'].notna().any():
-    col4.metric("Avg. Risk Rating", f"{filtered['facilityRiskRating'].mean():.2f}")
-
-# -------------------------
-# Time series
-# -------------------------
-st.markdown("### 📅 Violations Over Time")
-if not filtered.empty and filtered['InspectionDate'].notna().any():
-    violations_monthly = (
-        filtered.set_index("InspectionDate")
-                .resample("M")
-                .size()
-                .rename("Violations")
-                .reset_index()
-    )
-    fig1 = px.line(
-        violations_monthly,
-        x="InspectionDate",
-        y="Violations",
-        title="Monthly Violations",
-        labels={"InspectionDate": "Date", "Violations": "Violations"},
-    )
-    fig1.update_layout(title_x=0.5, height=380)
-    st.plotly_chart(fig1, use_container_width=True)
-else:
-    st.info("No dated records for current filters.")
-
-# -------------------------
-# Top ZIPs (robust build so columns are Zip/Violations)
-# -------------------------
-st.markdown("### 🗺️ Top 10 ZIP Codes by Violation Count")
-
-if not filtered.empty and 'Zip' in filtered.columns:
-    zips = (
-        filtered.dropna(subset=['Zip'])
-                .assign(Zip=lambda d: d['Zip'].astype(str).str[:5])
-                .groupby('Zip', as_index=False)
-                .size()
-                .rename(columns={'size': 'Violations'})
-                .sort_values('Violations', ascending=False)
-                .head(10)
-    )
-
-    fig2 = px.bar(
-        zips,
-        x='Zip',
-        y='Violations',
-        labels={'Zip': 'ZIP Code', 'Violations': 'Violation Count'},
-        title="Top 10 ZIP Codes by Violation Count"
-    )
-    fig2.update_layout(
-        xaxis_type='category',  # force categorical (no 23k-style ticks)
-        title_x=0.5,
-        height=420,
-        bargap=0.25
-    )
-    st.plotly_chart(fig2, use_container_width=True)
-else:
-    st.info("No rows to summarize for ZIPs.")
-
-# -------------------------
-# Violation Class Breakdown (with exact VAC definitions + tooltip + explainer)
-# -------------------------
-st.markdown("### ⚠️ Violation Class Breakdown")
-
-# Exact wording (12VAC5-421-10). Kept concise; see expander for citation.
-defs_exact = {
-    "Priority": (
-        "“contributes directly to the elimination, prevention or reduction to an acceptable level "
-        "of hazards associated with foodborne illness or injury.”"
-    ),
-    "Priority Foundation": (
-        "“whose application supports, facilitates, or enables one or more priority items.”"
-    ),
-    "Core": (
-        "“a provision … that is not designated as a priority item or a priority foundation item.”"
-    ),
-}
-
-if not filtered.empty and filtered['class'].notna().any():
-    class_counts = filtered.dropna(subset=['class']).copy()
-    class_counts['Definition'] = class_counts['class'].map(defs_exact)
-
-    fig3 = px.histogram(
-        class_counts,
-        x='class',
-        color='class',
-        color_discrete_sequence=["#F0E442", "#0072B2", "#D55E00"],
-        labels={'class': 'Violation Class', 'count': 'ount'},
-        hover_data=['Definition'],
-        title="Violation Classes"
-    )
-
-    # Inline explainer panel
-    with st.expander("What does each violation class mean?"):
-        st.markdown(
-            """
-    - **Priority** — Most critical; directly tied to foodborne illness risks.  
-    *Examples:* cold food above 41°F, no handwashing between tasks.
-    - **Priority Foundation** — Supports Priority controls; if missing, Priority issues can occur.  
-    *Examples:* no probe thermometer, no soap/paper at hand sink.
-    - **Core** — Good‑practice items: sanitation, maintenance, labeling, facility upkeep.  
-    *Examples:* dirty floors, broken tiles, unlabeled containers.
-
-    **Source:** [12VAC5-421-10. Definitions (Virginia Administrative Code)](https://law.lis.virginia.gov/admincode/title12/agency5/chapter421/section10/)
-            """
-        )
-
-    fig3.update_layout(
-        xaxis_title='Violation Class Type',
-        yaxis_title='Count',
-        title_x=0.5,
-        bargap=0.3,
-        showlegend=False
-    )
-    st.plotly_chart(fig3, use_container_width=True)
-else:
-    st.info("No class values to plot.")
-
-# -------------------------
-# Facility type breakdown (stacked by class)
-# -------------------------
-st.markdown("### 🧱 Facility Type Risk Profile (by Class)")
-if not filtered.empty and {'permitType', 'class'}.issubset(filtered.columns):
-    ft = (
-        filtered.assign(class_clean=filtered['class'])
-                .groupby(['permitType', 'class_clean'])
-                .size()
-                .reset_index(name='Count')
-    )
-    # Keep top 10 permit types by total count
-    top_types = (
-        ft.groupby('permitType')['Count'].sum()
-          .nlargest(10)
-          .index
-    )
-    ft_top = ft[ft['permitType'].isin(top_types)]
-
-    fig4 = px.bar(
-        ft_top, x='permitType', y='Count', color='class_clean',
-        color_discrete_sequence=["#F0E442", "#0072B2", "#D55E00"],
-        title="Top Permit Types by Violation Class",
-        labels={'permitType': 'Permit Type', 'class_clean': 'Class'},
-        barmode='stack'
-    )
-    fig4.update_layout(title_x=0.5, height=460)
-    st.plotly_chart(fig4, use_container_width=True)
-else:
-    st.info("No permitType/class data to summarize.")
-
-# -------------------------
-# Monthly class mix (stacked area)
-# -------------------------
-st.markdown("### 📈 Class Mix Over Time")
-if not filtered.empty and filtered['InspectionDate'].notna().any():
-    m = (
-        filtered.assign(class_clean=filtered['class'])
-                .set_index('InspectionDate')
-                .groupby([pd.Grouper(freq='M'), 'class_clean'])
-                .size()
-                .reset_index(name='Count')
-    )
-    fig5 = px.area(
-        m, x='InspectionDate', y='Count', color='class_clean',
-        color_discrete_sequence=["#F0E442", "#0072B2", "#D55E00"],
-        title="Monthly Violations by Class",
-        labels={'class_clean': 'Class'}
-    )
-    fig5.update_layout(title_x=0.5, height=420)
-    st.plotly_chart(fig5, use_container_width=True)
-else:
-    st.info("No dated class data for the selected filters.")
-
-# -------------------------
-# Top violations (label/code)
-# -------------------------
-st.markdown("### 🔢 Top Violation Types")
-
-if not filtered.empty:
-    if 'vnLabel' in filtered.columns and filtered['vnLabel'].notna().any():
-        top_v = (
-            filtered.groupby('vnLabel', as_index=False)
-                    .size()
-                    .rename(columns={'vnLabel': 'Violation', 'size': 'Count'})
-                    .sort_values('Count', ascending=False)
-                    .head(15)
-        )
-        fig6 = px.bar(top_v, x='Violation', y='Count', title="Top 15 Violation Labels")
-        fig6.update_layout(title_x=0.5, height=420)
-        st.plotly_chart(fig6, use_container_width=True)
-
-    elif 'code' in filtered.columns and filtered['code'].notna().any():
-        top_c = (
-            filtered.groupby('code', as_index=False)
-                    .size()
-                    .rename(columns={'code': 'Code', 'size': 'Count'})
-                    .sort_values('Count', ascending=False)
-                    .head(15)
-        )
-        fig6 = px.bar(top_c, x='Code', y='Count', title="Top 15 Violation Codes")
-        fig6.update_layout(title_x=0.5, height=420)
-        st.plotly_chart(fig6, use_container_width=True)
-
-    else:
-        st.info("No violation label/code columns to summarize.")
-else:
-    st.info("No rows to analyze for top violations.")
-
-# -------------------------
-# Repeat offenders (facilities)
-# -------------------------
-st.markdown("### 🔁 Repeat Offenders (Facilities)")
-if not filtered.empty and {'permitName', 'Zip', 'violationType'}.issubset(filtered.columns):
-    rep_tbl = (
-        filtered.groupby(['permitName', 'Zip'], dropna=False)
-                .agg(total=('violationType', 'size'),
-                     repeats=('isRepeat', 'sum'),
-                     priority=('isPriority', 'sum'))
-                .reset_index()
-                .sort_values(['repeats', 'total'], ascending=False)
-                .head(25)
-    )
-    st.dataframe(rep_tbl, use_container_width=True)
-else:
-    st.info("Not enough fields to compute repeat offenders table.")
-
-# -------------------------
-# Map (if lat/lon provided)
-# -------------------------
-if {'Latitude', 'Longitude'}.issubset(filtered.columns):
-    st.markdown("### 🗺️ Facility Map")
-    map_df = filtered[['Latitude', 'Longitude']].dropna().rename(columns={'Latitude': 'lat', 'Longitude': 'lon'})
-    if not map_df.empty:
-        st.map(map_df, zoom=6)
-    else:
-        st.info("No latitude/longitude available for the current selection.")
-
-# -------------------------
-# Download filtered CSV
-# -------------------------
-st.markdown("### ⬇️ Export")
-st.download_button(
-    "Download filtered CSV",
-    data=filtered.to_csv(index=False).encode("utf-8"),
-    file_name="va_food_inspections_filtered.csv",
-    mime="text/csv"
+st.set_page_config(
+    page_title="Virginia Food Inspection Risk Explorer",
+    page_icon=":bar_chart:",
+    layout="wide",
 )
 
-# -------------------------
-# View raw data
-# -------------------------
-st.markdown("### 🔎 View Raw Data")
-with st.expander("Open table"):
-    if not filtered.empty:
-        st.dataframe(filtered, use_container_width=True)
-        st.download_button(
-            "⬇️ Download Raw Data as CSV",
-            data=filtered.to_csv(index=False).encode("utf-8"),
-            file_name="va_food_inspections_raw.csv",
-            mime="text/csv"
-        )
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+DATA_CANDIDATES = [
+    PROJECT_ROOT / "data" / "processed" / "va_food_inspections.parquet",
+    PROJECT_ROOT / "cleaned_inspections.parquet",
+]
+
+COLOR_SCALE = {
+    "Priority": "#d95f02",
+    "Priority Foundation": "#1b9e77",
+    "Core": "#7570b3",
+}
+
+
+def resolve_data_path() -> Path:
+    for candidate in DATA_CANDIDATES:
+        if candidate.exists():
+            return candidate
+    raise FileNotFoundError("No processed parquet file found for the dashboard.")
+
+
+@st.cache_data(show_spinner=False)
+def load_data() -> pd.DataFrame:
+    df = pd.read_parquet(resolve_data_path())
+    df["InspectionDate"] = pd.to_datetime(df["InspectionDate"], errors="coerce")
+    df["Year"] = df["InspectionDate"].dt.year
+
+    for column in ["healthDistrict", "permitType", "status", "purpose", "class", "violationType"]:
+        if column in df.columns:
+            df[column] = df[column].astype("string").str.strip()
+            df.loc[df[column].isin(["", "nan", "None", "<NA>"]), column] = pd.NA
+
+    df["class"] = df["class"].replace({"Priority ": "Priority", "Priority  ": "Priority"})
+    df["Zip"] = (
+        df.get("Zip", pd.Series(index=df.index, dtype="string"))
+        .astype("string")
+        .str.extract(r"(\d{5})", expand=False)
+    )
+    df["facilityRiskRating"] = pd.to_numeric(df.get("facilityRiskRating"), errors="coerce")
+    if "isRepeat" in df.columns:
+        df["isRepeat"] = df["isRepeat"].fillna(False).astype(bool)
     else:
-        st.info("No rows match the current filters.")
+        df["isRepeat"] = df["violationType"].fillna("").str.contains("Repeat", case=False, na=False)
+    if "isCorrected" in df.columns:
+        df["isCorrected"] = df["isCorrected"].fillna(False).astype(bool)
+    else:
+        df["isCorrected"] = df["violationType"].fillna("").str.contains("COS", case=False, na=False)
+    df["isPriority"] = df["class"].eq("Priority")
+    return df
+
+
+def pct(value: float) -> str:
+    return f"{value:.1%}"
+
+
+def percent_axis(fig, column: str, title: str) -> None:
+    fig.update_layout(yaxis_tickformat=".0%", yaxis_title=title)
+
+
+def build_sidebar(df: pd.DataFrame) -> dict[str, object]:
+    st.sidebar.header("Filter the analysis")
+    years = sorted(df["Year"].dropna().unique().tolist())
+    districts = sorted(df["healthDistrict"].dropna().unique().tolist())
+    permit_types = (
+        df["permitType"]
+        .value_counts()
+        .head(12)
+        .index
+        .tolist()
+    )
+    classes = [item for item in ["Priority", "Priority Foundation", "Core"] if item in df["class"].dropna().unique()]
+    purposes = sorted(df["purpose"].dropna().unique().tolist())
+
+    year_range = st.sidebar.slider(
+        "Year range",
+        min_value=int(min(years)),
+        max_value=int(max(years)),
+        value=(int(min(years)), int(max(years))),
+    )
+    selected_districts = st.sidebar.multiselect("Health district", districts)
+    selected_types = st.sidebar.multiselect(
+        "Facility type",
+        permit_types,
+        help="Starts with the 12 most common facility types to keep the filter practical.",
+    )
+    selected_classes = st.sidebar.multiselect("Violation class", classes)
+    selected_purposes = st.sidebar.multiselect("Inspection purpose", purposes)
+    risk_range = st.sidebar.slider("Facility risk rating", 1.0, 4.0, (1.0, 4.0), step=1.0)
+    only_permitted = st.sidebar.checkbox("Currently permitted only", value=True)
+    facility_search = st.sidebar.text_input("Facility name contains")
+
+    st.sidebar.caption(
+        "Note: this project analyzes recorded violation rows, not a complete census of all inspections."
+    )
+
+    return {
+        "year_range": year_range,
+        "districts": selected_districts,
+        "permit_types": selected_types,
+        "classes": selected_classes,
+        "purposes": selected_purposes,
+        "risk_range": risk_range,
+        "only_permitted": only_permitted,
+        "facility_search": facility_search,
+    }
+
+
+def apply_filters(df: pd.DataFrame, filters: dict[str, object]) -> pd.DataFrame:
+    filtered = df.copy()
+    year_start, year_end = filters["year_range"]
+    filtered = filtered[filtered["Year"].between(year_start, year_end)]
+
+    if filters["districts"]:
+        filtered = filtered[filtered["healthDistrict"].isin(filters["districts"])]
+    if filters["permit_types"]:
+        filtered = filtered[filtered["permitType"].isin(filters["permit_types"])]
+    if filters["classes"]:
+        filtered = filtered[filtered["class"].isin(filters["classes"])]
+    if filters["purposes"]:
+        filtered = filtered[filtered["purpose"].isin(filters["purposes"])]
+
+    risk_low, risk_high = filters["risk_range"]
+    filtered = filtered[
+        filtered["facilityRiskRating"].isna()
+        | filtered["facilityRiskRating"].between(risk_low, risk_high)
+    ]
+
+    if filters["only_permitted"]:
+        filtered = filtered[filtered["status"].fillna("").str.lower() == "permitted"]
+
+    facility_search = filters["facility_search"]
+    if facility_search:
+        filtered = filtered[
+            filtered["permitName"].fillna("").str.contains(facility_search, case=False, na=False)
+        ]
+
+    return filtered
+
+
+def district_profile(df: pd.DataFrame) -> pd.DataFrame:
+    return (
+        df.groupby("healthDistrict")
+        .agg(
+            violation_records=("permitNumber", "size"),
+            facilities=("permitNumber", "nunique"),
+            priority_share=("class", lambda s: (s == "Priority").mean()),
+            repeat_share=("isRepeat", "mean"),
+            corrected_share=("isCorrected", "mean"),
+        )
+        .assign(records_per_facility=lambda d: d["violation_records"] / d["facilities"])
+        .query("facilities >= 50")
+        .sort_values("records_per_facility", ascending=False)
+        .reset_index()
+    )
+
+
+def facility_profile(df: pd.DataFrame) -> pd.DataFrame:
+    return (
+        df.groupby("permitType")
+        .agg(
+            violation_records=("permitNumber", "size"),
+            facilities=("permitNumber", "nunique"),
+            priority_share=("class", lambda s: (s == "Priority").mean()),
+            repeat_share=("isRepeat", "mean"),
+            corrected_share=("isCorrected", "mean"),
+        )
+        .assign(records_per_facility=lambda d: d["violation_records"] / d["facilities"])
+        .query("violation_records >= 500")
+        .sort_values("priority_share", ascending=False)
+        .reset_index()
+    )
+
+
+def monthly_trend(df: pd.DataFrame) -> pd.DataFrame:
+    return (
+        df.set_index("InspectionDate")
+        .resample("M")
+        .agg(
+            violation_records=("permitNumber", "size"),
+            priority_share=("isPriority", "mean"),
+            corrected_share=("isCorrected", "mean"),
+        )
+        .reset_index()
+    )
+
+
+def repeat_leaderboard(df: pd.DataFrame) -> pd.DataFrame:
+    return (
+        df.groupby(["permitName", "healthDistrict", "permitType"], dropna=False)
+        .agg(
+            violation_records=("permitNumber", "size"),
+            repeat_violations=("isRepeat", "sum"),
+            priority_violations=("isPriority", "sum"),
+            corrected_onsite=("isCorrected", "sum"),
+        )
+        .query("violation_records >= 15")
+        .sort_values(["repeat_violations", "violation_records"], ascending=False)
+        .head(20)
+        .reset_index()
+    )
+
+
+def kpi_row(df: pd.DataFrame) -> None:
+    total_records = len(df)
+    total_facilities = int(df["permitNumber"].nunique())
+    priority_share = float(df["isPriority"].mean())
+    repeat_share = float(df["isRepeat"].mean())
+    corrected_share = float(df["isCorrected"].mean())
+
+    col1, col2, col3, col4, col5 = st.columns(5)
+    col1.metric("Violation records", f"{total_records:,}")
+    col2.metric("Facilities represented", f"{total_facilities:,}")
+    col3.metric("Priority share", pct(priority_share))
+    col4.metric("Repeat-coded share", pct(repeat_share))
+    col5.metric("Corrected on site", pct(corrected_share))
+
+
+def overview_tab(df: pd.DataFrame) -> None:
+    kpi_row(df)
+    trend = monthly_trend(df)
+    district = district_profile(df)
+
+    left, right = st.columns([1.4, 1])
+    with left:
+        fig = px.line(
+            trend,
+            x="InspectionDate",
+            y="violation_records",
+            title="Monthly recorded violation volume",
+            markers=True,
+        )
+        fig.update_layout(height=360, xaxis_title="", yaxis_title="Violation records")
+        st.plotly_chart(fig, use_container_width=True)
+
+    with right:
+        class_mix = (
+            df["class"]
+            .value_counts(dropna=False)
+            .rename_axis("class")
+            .reset_index(name="records")
+        )
+        class_mix = class_mix[class_mix["class"].notna()]
+        fig = px.bar(
+            class_mix,
+            x="class",
+            y="records",
+            color="class",
+            color_discrete_map=COLOR_SCALE,
+            title="Violation mix by class",
+        )
+        fig.update_layout(height=360, showlegend=False, xaxis_title="", yaxis_title="Records")
+        st.plotly_chart(fig, use_container_width=True)
+
+    if not district.empty:
+        lead = district.iloc[0]
+        st.info(
+            f"{lead['healthDistrict']} currently shows the highest observed burden in the filtered view "
+            f"at {lead['records_per_facility']:.1f} violation records per facility. This is a burden indicator, "
+            "not a causal explanation."
+        )
+
+
+def geography_tab(df: pd.DataFrame) -> None:
+    district = district_profile(df)
+    if district.empty:
+        st.warning("Not enough district coverage remains after filtering to compare geographies.")
+        return
+
+    left, right = st.columns(2)
+    with left:
+        burden = district.head(12).sort_values("records_per_facility")
+        fig = px.bar(
+            burden,
+            x="records_per_facility",
+            y="healthDistrict",
+            orientation="h",
+            title="Highest violation burden per facility",
+            labels={"records_per_facility": "Violation records per facility", "healthDistrict": ""},
+        )
+        fig.update_layout(height=440)
+        st.plotly_chart(fig, use_container_width=True)
+
+    with right:
+        severity = district.sort_values("priority_share", ascending=False).head(12).sort_values("priority_share")
+        fig = px.bar(
+            severity,
+            x="priority_share",
+            y="healthDistrict",
+            orientation="h",
+            title="Highest Priority-share districts",
+            labels={"priority_share": "Priority share", "healthDistrict": ""},
+        )
+        percent_axis(fig, "priority_share", "Priority share")
+        fig.update_layout(height=440)
+        st.plotly_chart(fig, use_container_width=True)
+
+    st.dataframe(
+        district[[
+            "healthDistrict",
+            "violation_records",
+            "facilities",
+            "records_per_facility",
+            "priority_share",
+            "repeat_share",
+            "corrected_share",
+        ]],
+        use_container_width=True,
+        hide_index=True,
+    )
+
+
+def facility_tab(df: pd.DataFrame) -> None:
+    facility = facility_profile(df)
+    if facility.empty:
+        st.warning("Not enough facility-type volume remains after filtering for a stable comparison.")
+        return
+
+    fig = px.scatter(
+        facility,
+        x="records_per_facility",
+        y="priority_share",
+        size="violation_records",
+        color="repeat_share",
+        hover_name="permitType",
+        title="Facility types: burden vs severity",
+        labels={
+            "records_per_facility": "Violation records per facility",
+            "priority_share": "Priority share",
+            "repeat_share": "Repeat-coded share",
+        },
+        color_continuous_scale="Sunsetdark",
+    )
+    fig.update_layout(height=460)
+    fig.update_yaxes(tickformat=".0%")
+    st.plotly_chart(fig, use_container_width=True)
+
+    st.dataframe(
+        facility[[
+            "permitType",
+            "violation_records",
+            "facilities",
+            "records_per_facility",
+            "priority_share",
+            "repeat_share",
+            "corrected_share",
+        ]],
+        use_container_width=True,
+        hide_index=True,
+    )
+
+
+def repeat_tab(df: pd.DataFrame) -> None:
+    leaderboard = repeat_leaderboard(df)
+    district = district_profile(df)
+
+    left, right = st.columns([1.1, 1])
+    with left:
+        if not leaderboard.empty:
+            chart_data = leaderboard.head(12).sort_values("repeat_violations")
+            fig = px.bar(
+                chart_data,
+                x="repeat_violations",
+                y="permitName",
+                orientation="h",
+                color="priority_violations",
+                title="Facilities with the most repeat-coded violations",
+                labels={"permitName": "", "repeat_violations": "Repeat-coded violations"},
+                color_continuous_scale="OrRd",
+            )
+            fig.update_layout(height=460)
+            st.plotly_chart(fig, use_container_width=True)
+        else:
+            st.info("No facility repeat leaderboard is available for the current filter set.")
+
+    with right:
+        fig = px.scatter(
+            district,
+            x="repeat_share",
+            y="corrected_share",
+            size="violation_records",
+            color="priority_share",
+            hover_name="healthDistrict",
+            title="District repeat vs correction profile",
+            labels={
+                "repeat_share": "Repeat-coded share",
+                "corrected_share": "Corrected-on-site share",
+                "priority_share": "Priority share",
+            },
+            color_continuous_scale="Tealgrn",
+        )
+        fig.update_layout(height=460)
+        fig.update_xaxes(tickformat=".0%")
+        fig.update_yaxes(tickformat=".0%")
+        st.plotly_chart(fig, use_container_width=True)
+
+    st.dataframe(leaderboard, use_container_width=True, hide_index=True)
+
+
+def data_explorer_tab(df: pd.DataFrame) -> None:
+    st.markdown(
+        """
+        **How to read this project**
+
+        - Each row is a reported violation record, not a complete inspection scorecard.
+        - District and facility comparisons are descriptive and should not be treated as causal.
+        - 2025 is year-to-date, so annual comparisons should be interpreted carefully.
+        """
+    )
+
+    st.download_button(
+        "Download filtered records as CSV",
+        data=df.to_csv(index=False).encode("utf-8"),
+        file_name="va_food_inspection_filtered_records.csv",
+        mime="text/csv",
+    )
+    st.dataframe(df, use_container_width=True, hide_index=True)
+
+
+def main() -> None:
+    df = load_data()
+
+    st.title("Virginia Food Inspection Risk Explorer")
+    st.caption(
+        "A portfolio case study on where recorded food-safety violation burden, severity, and repeat issues appear most concentrated across Virginia."
+    )
+    st.markdown(
+        """
+        This dashboard is the presentation layer for the broader analytics project. It focuses on three practical questions:
+        where violation burden is heaviest, which facility types show a harsher severity mix, and where repeat issues persist.
+        """
+    )
+
+    filters = build_sidebar(df)
+    filtered = apply_filters(df, filters)
+
+    if filtered.empty:
+        st.warning("No records match the current filters. Adjust the sidebar to continue.")
+        return
+
+    tabs = st.tabs(
+        [
+            "Overview",
+            "Geography",
+            "Facility Types",
+            "Repeat & Correction",
+            "Data Explorer",
+        ]
+    )
+
+    with tabs[0]:
+        overview_tab(filtered)
+    with tabs[1]:
+        geography_tab(filtered)
+    with tabs[2]:
+        facility_tab(filtered)
+    with tabs[3]:
+        repeat_tab(filtered)
+    with tabs[4]:
+        data_explorer_tab(filtered)
+
+
+if __name__ == "__main__":
+    main()
